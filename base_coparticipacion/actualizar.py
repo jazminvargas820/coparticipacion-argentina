@@ -19,8 +19,9 @@ import re
 import shutil
 import sys
 import tempfile
+import json
 import time
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urljoin, unquote
 
@@ -162,6 +163,84 @@ def actualizar_consolidados(links):
 
 
 # ----------------------------------------------------------------------
+# Modo "esperar": revisa Hacienda cada 5 minutos hasta que aparece el dato de hoy
+# ----------------------------------------------------------------------
+ARG = timezone(timedelta(hours=-3))
+CADA_MINUTOS = 5
+
+
+def ahora_arg():
+    return datetime.now(ARG)
+
+
+def ultimo_dato_web():
+    """Última fecha que ya tiene la web (datos.json)."""
+    try:
+        return json.loads((RAIZ / "data" / "datos.json").read_text())["fin"]
+    except Exception:
+        return ""
+
+
+def ultimo_dato_hacienda(diarios):
+    """Última fecha que trae el Excel diario más reciente publicado por Hacienda."""
+    ultima = ""
+    for url in diarios:
+        tmp = TEMPORAL / ("chequeo_" + nombre_de(url))
+        try:
+            tmp.write_bytes(bajar(url))
+            d = armar_base.leer_diario(tmp)
+            if len(d):
+                ultima = max(ultima, str(d["fecha"].max().date()))
+        except Exception as e:
+            print(f"  ! No pude revisar {nombre_de(url)}: {e}")
+        finally:
+            tmp.unlink(missing_ok=True)
+    return ultima
+
+
+MESES = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"]
+
+
+def candidatos_del_mes(diarios):
+    """Excel diarios que pueden traer el dato de hoy: los que todavía no tenemos
+    (Hacienda cambia el nombre cada día) y los que nombran el mes actual."""
+    locales = {f.name for f in CARPETA_DIARIOS.glob("*.xls")}
+    mes = MESES[ahora_arg().month - 1]
+    elegidos = [u for u in diarios
+                if nombre_de(u) not in locales or mes in nombre_de(u).lower()]
+    return elegidos or diarios
+
+
+def esperar_dato_de_hoy():
+    hoy = ahora_arg().date().isoformat()
+    # Corta a las 23:30 o a las 5 h 40 min de empezar (límite de GitHub: 6 h)
+    limite = min(ahora_arg().replace(hour=23, minute=30, second=0),
+                 ahora_arg() + timedelta(hours=5, minutes=40))
+    if ultimo_dato_web() >= hoy:
+        print(f"La web ya tiene el dato de hoy ({hoy}). Nada que esperar.")
+        return
+    while True:
+        try:
+            diarios, _ = links_de_la_pagina()
+            recientes = candidatos_del_mes(diarios)
+            ultima = ultimo_dato_hacienda(recientes)
+        except Exception as e:
+            print(f"  ! Error revisando Hacienda: {e}")
+            ultima = ""
+        hora = ahora_arg().strftime("%H:%M")
+        if ultima >= hoy:
+            print(f"[{hora}] ¡Apareció el dato de hoy ({ultima})! Actualizo la web.")
+            return
+        if ahora_arg() + timedelta(minutes=CADA_MINUTOS) > limite:
+            print(f"[{hora}] Hoy Hacienda no publicó todavía (último: {ultima or '?'}). "
+                  "Actualizo con lo que hay y termino.")
+            return
+        print(f"[{hora}] Todavía no está (último en Hacienda: {ultima or '?'}). "
+              f"Reviso de nuevo en {CADA_MINUTOS} min.")
+        time.sleep(CADA_MINUTOS * 60)
+
+
+# ----------------------------------------------------------------------
 def main():
     print(f"Buscando archivos en {PAGINA}\n")
     diarios, consolidados = links_de_la_pagina()
@@ -182,4 +261,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--esperar" in sys.argv:
+        esperar_dato_de_hoy()
     main()
